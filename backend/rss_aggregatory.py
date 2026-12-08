@@ -7,7 +7,7 @@ import calendar
 import feedparser
 import nltk
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from zoneinfo import ZoneInfo
 from nltk.corpus import stopwords
@@ -21,7 +21,13 @@ FRONTEND_JSON_OUTPUT = os.path.join(
     BASE_DIR, "..", "frontend", "public", "latest_cyber_news.json"
 )
 
-MAX_ARTICLES_PER_FEED = 3
+# Keep every matching post published in the last WINDOW_DAYS days.
+WINDOW_DAYS = 7
+# Feeds whose newest post is older than this are skipped and reported as quiet.
+QUIET_DAYS = 30
+# Date formats some feeds use that RFC 822/ISO parsing does not handle
+# (e.g. CrowdStrike: "Dec 07, 2026 00:00:00-0600").
+EXTRA_DATE_FORMATS = ("%b %d, %Y %H:%M:%S%z", "%b %d, %Y %H:%M:%S %z")
 MAX_TAGS = 8
 MIN_WORD_LEN = 3
 EASTERN_TZ = ZoneInfo("America/New_York")
@@ -136,6 +142,12 @@ def parse_entry_date(entry) -> datetime | None:
             except Exception:
                 pass
 
+            for fmt in EXTRA_DATE_FORMATS:
+                try:
+                    return datetime.strptime(value.strip(), fmt).astimezone(EASTERN_TZ)
+                except ValueError:
+                    pass
+
     return None
 
 def clean_html(text:str) -> str:
@@ -208,23 +220,44 @@ def parse_feed(
     feed_title: str,
     feed_url: str,
     site_url: str = "",
-    max_articles: int = 3,
-) -> list[dict]:
+    now: datetime | None = None,
+) -> tuple[list[dict], str]:
+    """Return (articles from the last WINDOW_DAYS days, feed status).
+
+    Status is one of: "ok", "quiet" (no post in QUIET_DAYS days, skipped),
+    "undated" (no entry has a date), "empty" (no entries, or unreadable).
+    """
     logging.info(f"Reading feed: {feed_title}")
     parsed = feedparser.parse(feed_url)
 
     if getattr(parsed, "bozo", 0):
         logging.warning(f"Feed may be malformed: {feed_title}")
 
+    if not parsed.entries:
+        return [], "empty"
+
+    now = now or datetime.now(EASTERN_TZ)
+    window_start = now - timedelta(days=WINDOW_DAYS)
+
+    dated = [(entry, parse_entry_date(entry)) for entry in parsed.entries]
+    dates = [d for _, d in dated if d]
+    if not dates:
+        return [], "undated"
+    if max(dates) < now - timedelta(days=QUIET_DAYS):
+        return [], "quiet"
+
     articles = []
-    for entry in parsed.entries:
+    for entry, published in dated:
         title = getattr(entry, "title", "").strip()
         link = getattr(entry, "link", "").strip()
         summary = get_entry_summary(entry)
-        published = parse_entry_date(entry)
         combined_text = f"{title} {summary}".strip()
 
         if not title or not link:
+            continue
+
+        # Undated entries can't be placed in the window, so they are left out.
+        if not published or published < window_start:
             continue
 
         if not matches_keyword_filter(combined_text):
@@ -246,12 +279,7 @@ def parse_feed(
             }
         )
 
-    articles.sort(
-        key=lambda x: x["published_eastern"] or "",
-        reverse=True,
-    )
-
-    return articles[:max_articles]
+    return articles, "ok"
 
 
 def main() -> None:
@@ -263,18 +291,37 @@ def main() -> None:
     feeds = parse_opml(OPML_FILE)
     logging.info(f"Found {len(feeds)} feed(s) in OPML")
 
+    now = datetime.now(EASTERN_TZ)
     all_articles = []
+    seen_links = set()
+    status_by_feed: dict[str, list[str]] = {}
     for feed in feeds:
         try:
-            articles = parse_feed(
+            articles, status = parse_feed(
                 feed_title=feed["feed_title"],
                 feed_url=feed["feed_url"],
                 site_url=feed.get("site_url", ""),
-                max_articles=MAX_ARTICLES_PER_FEED,
+                now=now,
             )
-            all_articles.extend(articles)
         except Exception as exc:
             logging.exception(f"Failed processing {feed['feed_title']}: {exc}")
+            status = "failed"
+            articles = []
+        status_by_feed.setdefault(status, []).append(feed["feed_title"])
+        for article in articles:
+            # The same post can appear in more than one feed; keep it once.
+            if article["link"] in seen_links:
+                continue
+            seen_links.add(article["link"])
+            all_articles.append(article)
+
+    for status in ("quiet", "undated", "empty", "failed"):
+        names = status_by_feed.get(status, [])
+        if names:
+            logging.info(f"{status.capitalize()} feeds skipped ({len(names)}): {', '.join(sorted(names))}")
+    logging.info(
+        f"Feeds with posts in the last {QUIET_DAYS} days: {len(status_by_feed.get('ok', []))} of {len(feeds)}"
+    )
 
     all_articles.sort(
         key=lambda x: x["published_eastern"] or "",
@@ -285,7 +332,9 @@ def main() -> None:
     with open(FRONTEND_JSON_OUTPUT, "w", encoding="utf-8") as f:
         json.dump(all_articles, f, indent=2, ensure_ascii=False)
 
-    logging.info(f"Saved {len(all_articles)} articles to {FRONTEND_JSON_OUTPUT}")
+    logging.info(
+        f"Saved {len(all_articles)} articles from the last {WINDOW_DAYS} days to {FRONTEND_JSON_OUTPUT}"
+    )
 
 
 if __name__ == "__main__":
