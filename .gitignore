@@ -11,6 +11,7 @@ frontend/dist/
 
 # Generated JSON output
 frontend/public/latest_cyber_news.json
+backend/output/
 
 # Environment / secrets
 .env
