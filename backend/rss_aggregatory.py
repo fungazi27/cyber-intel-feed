@@ -3,6 +3,7 @@ import re
 import json
 import hashlib
 import logging
+import socket
 import calendar
 import feedparser
 import nltk
@@ -20,6 +21,9 @@ OPML_FILE = os.path.join(BASE_DIR, "feeds.opml")
 FRONTEND_JSON_OUTPUT = os.path.join(
     BASE_DIR, "..", "frontend", "public", "latest_cyber_news.json"
 )
+# Full article HTML from feeds that include it, keyed by article id. Kept out of
+# the web page's JSON (too large to load); read by the Agentic DaC collector.
+CONTENT_JSON_OUTPUT = os.path.join(BASE_DIR, "output", "latest_article_content.json")
 
 # Keep every matching post published in the last WINDOW_DAYS days.
 WINDOW_DAYS = 7
@@ -72,6 +76,10 @@ KEYWORD_FILTER = {
 }
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+
+# feedparser has no timeout of its own; without this one stalled feed blocks the whole run.
+FEED_TIMEOUT_SECONDS = 30
+socket.setdefaulttimeout(FEED_TIMEOUT_SECONDS)
 
 def ensure_nltk_data() -> None:
     """Download required NLTK resources if they are missing."""
@@ -208,6 +216,16 @@ def stable_article_id(link: str, title: str) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
+def get_entry_content(entry) -> str:
+    """Full article HTML when the feed carries it (content:encoded / Atom content), else ""."""
+    best = ""
+    for item in getattr(entry, "content", None) or []:
+        value = item.get("value", "") if isinstance(item, dict) else getattr(item, "value", "")
+        if len(value) > len(best):
+            best = value
+    return best
+
+
 def get_entry_summary(entry) -> str:
     if hasattr(entry, "summary"):
         return clean_html(entry.summary)
@@ -276,6 +294,7 @@ def parse_feed(
                 "published_eastern": published.isoformat() if published else None,
                 "summary": summary,
                 "tags": tags,
+                "content_html": get_entry_content(entry),
             }
         )
 
@@ -328,9 +347,23 @@ def main() -> None:
         reverse=True,
     )
 
+    # Full text goes to its own file; the web page's JSON stays small.
+    content_by_id = {}
+    for article in all_articles:
+        content = article.pop("content_html", "")
+        if content:
+            content_by_id[article["id"]] = {"link": article["link"], "content_html": content}
+
     os.makedirs(os.path.dirname(FRONTEND_JSON_OUTPUT), exist_ok=True)
     with open(FRONTEND_JSON_OUTPUT, "w", encoding="utf-8") as f:
         json.dump(all_articles, f, indent=2, ensure_ascii=False)
+
+    os.makedirs(os.path.dirname(CONTENT_JSON_OUTPUT), exist_ok=True)
+    with open(CONTENT_JSON_OUTPUT, "w", encoding="utf-8") as f:
+        json.dump(content_by_id, f, ensure_ascii=False)
+    logging.info(
+        f"Saved full text for {len(content_by_id)} of {len(all_articles)} articles to {CONTENT_JSON_OUTPUT}"
+    )
 
     logging.info(
         f"Saved {len(all_articles)} articles from the last {WINDOW_DAYS} days to {FRONTEND_JSON_OUTPUT}"
